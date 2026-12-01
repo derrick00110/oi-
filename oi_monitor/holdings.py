@@ -3,8 +3,9 @@
 The list lives in ``data/holdings.json``. Older files are a JSON array of
 USDT perpetual symbols. The current file is an object: each holding has a
 reference price, and ``closed_watch`` remembers coins removed from the list.
-The scan reads it again every round, and the CLI edits that same file, so an
-add or a remove applies on the next scan while the server is up.
+A removed coin is an old coin for seven days from ``closed_at``. The scan reads
+the file again every round, and the CLI edits that same file, so an add or a
+remove applies on the next scan while the server is up.
 """
 
 from __future__ import annotations
@@ -24,6 +25,10 @@ FILE_NAME = "holdings.json"
 # A holding is through this fraction of its reference price when the stop alert fires.
 STOP_LOSS_FRACTION = 0.125
 CLOSED_GREEN_LIMIT = 2
+# Closed coins stay on the watch for seven days, then the next scan drops them.
+OLD_COIN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+# Consecutive rising greens. A sent broadcast that is not one of those clears it.
+OLD_COIN_GREEN_STREAK = 4
 
 
 def default_data_dir() -> Path:
@@ -111,6 +116,28 @@ def _clean_holdings(raw) -> list[dict]:
     return cleaned
 
 
+def _non_negative_int(raw, *keys: str) -> int:
+    value = None
+    for key in keys:
+        if key in raw:
+            value = raw.get(key)
+            break
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _watch(symbol: str, closed_at: int, green_count: int = 0, green_streak: int = 0) -> dict:
+    return {
+        "symbol": symbol,
+        "closed_at": int(closed_at),
+        "green_count": int(green_count),
+        "green_streak": int(green_streak),
+    }
+
+
 def _clean_watch_item(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -118,19 +145,13 @@ def _clean_watch_item(raw) -> dict | None:
         symbol = normalize_symbol(str(raw.get("symbol") or ""))
     except ValueError:
         return None
-    try:
-        closed_at = int(raw.get("closed_at", raw.get("closedAt")) or 0)
-    except (TypeError, ValueError):
-        closed_at = 0
-    if closed_at < 0:
-        closed_at = 0
-    try:
-        green_count = int(raw.get("green_count", raw.get("greenCount")) or 0)
-    except (TypeError, ValueError):
-        green_count = 0
-    if green_count < 0:
-        green_count = 0
-    return {"symbol": symbol, "closed_at": closed_at, "green_count": green_count}
+    closed_at = _non_negative_int(raw, "closed_at", "closedAt")
+    return _watch(
+        symbol,
+        closed_at,
+        _non_negative_int(raw, "green_count", "greenCount"),
+        _non_negative_int(raw, "green_streak", "greenStreak"),
+    )
 
 
 def _clean_watch(raw) -> list[dict]:
@@ -161,11 +182,42 @@ def _public_holdings(state: dict) -> list[dict]:
     return [{"symbol": item["symbol"], "entry_price": item["entry_price"]} for item in state["holdings"]]
 
 
+def _expires_at(closed_at: int) -> int:
+    return int(closed_at) + OLD_COIN_WINDOW_MS
+
+
+def _public_watch_item(item: dict) -> dict:
+    return {
+        "symbol": item["symbol"],
+        "closed_at": int(item["closed_at"]),
+        "green_count": int(item["green_count"]),
+        "green_streak": int(item["green_streak"]),
+        "expires_at": _expires_at(item["closed_at"]),
+    }
+
+
 def _public_watch(state: dict) -> list[dict]:
-    return [
-        {"symbol": item["symbol"], "closed_at": item["closed_at"], "green_count": item["green_count"]}
-        for item in state["closed_watch"]
-    ]
+    return [_public_watch_item(item) for item in state["closed_watch"]]
+
+
+def _moment_ms(now: float | None) -> int:
+    moment = time.time() if now is None else float(now)
+    return int(moment * 1000)
+
+
+def _drop_expired(state: dict, now_ms: int) -> bool:
+    """Remove watches whose seven days ended at ``now_ms``. Counts go with them."""
+    kept = []
+    dropped = False
+    for item in state["closed_watch"]:
+        closed_at = int(item["closed_at"])
+        if closed_at > 0 and now_ms >= closed_at + OLD_COIN_WINDOW_MS:
+            dropped = True
+            continue
+        kept.append(item)
+    if dropped:
+        state["closed_watch"] = kept
+    return dropped
 
 
 def _symbols(state: dict) -> list[str]:
@@ -264,7 +316,7 @@ class HoldingsBook:
             if removed:
                 state["holdings"] = [item for item in state["holdings"] if item["symbol"] != symbol]
                 state["closed_watch"] = [item for item in state["closed_watch"] if item["symbol"] != symbol]
-                state["closed_watch"].append({"symbol": symbol, "closed_at": closed_at, "green_count": 0})
+                state["closed_watch"].append(_watch(symbol, closed_at))
                 self._write(state)
             return {
                 "symbol": symbol,
@@ -273,37 +325,103 @@ class HoldingsBook:
                 "closed_watch": _public_watch(state),
             }
 
+    def replace(self, raw_symbols, now: float | None = None) -> dict:
+        """Replace the holdings list. Symbols that leave become old coins.
+
+        Symbols that stay keep their reference price. A symbol on the new list
+        is not an old coin. ``now`` is epoch seconds for the close timestamp.
+        """
+        if isinstance(raw_symbols, str) or not isinstance(raw_symbols, (list, tuple)):
+            raise ValueError("持仓列表无效")
+        wanted: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_symbols:
+            if isinstance(raw, dict):
+                raw = raw.get("symbol")
+            symbol = normalize_symbol(raw)
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            wanted.append(symbol)
+        closed_at = _moment_ms(now)
+        with _FileLock(self._lock_path):
+            state = self._load()
+            previous = {item["symbol"]: item for item in state["holdings"]}
+            removed = [symbol for symbol in previous if symbol not in seen]
+            old_holdings = list(state["holdings"])
+            old_watch = list(state["closed_watch"])
+            state["holdings"] = [previous[symbol] if symbol in previous else _entry(symbol) for symbol in wanted]
+            state["closed_watch"] = [item for item in state["closed_watch"] if item["symbol"] not in seen]
+            for symbol in removed:
+                state["closed_watch"] = [item for item in state["closed_watch"] if item["symbol"] != symbol]
+                state["closed_watch"].append(_watch(symbol, closed_at))
+            if state["holdings"] != old_holdings or state["closed_watch"] != old_watch:
+                self._write(state)
+            return {"holdings": _symbols(state), "closed_watch": _public_watch(state)}
+
+    def active_symbols(self, now: float | None = None) -> set[str]:
+        """Drop watches whose seven days are over, persist that, and return the rest.
+
+        ``now`` is epoch seconds. A scan passes its own clock so a replay does
+        not expire coins against the wall clock.
+        """
+        now_ms = _moment_ms(now)
+        with _FileLock(self._lock_path):
+            state = self._load()
+            if _drop_expired(state, now_ms):
+                self._write(state)
+            return {item["symbol"] for item in state["closed_watch"]}
+
     def note_long_green(self, raw, at_ms: int) -> dict | None:
         """Count one rising open-interest and price broadcast after the close.
 
-        The second one drops the coin from the watch list and returns that record.
-        Greens from before the close are ignored. A coin that is not watched
-        returns None.
+        Greens from before the close are ignored. A coin past the seven-day
+        window is dropped and not counted. The second rising green still arms
+        the buy-back alert, and the coin stays on the watch until the window
+        ends or it is held again. The fourth and later consecutive rising greens
+        arm the emphasis alert. A coin that is not watched returns None.
         """
         try:
             symbol = normalize_symbol(raw)
-        except ValueError:
-            return None
-        try:
             at = int(at_ms)
         except (TypeError, ValueError):
             return None
         with _FileLock(self._lock_path):
             state = self._load()
+            changed = _drop_expired(state, at)
             watch = next((item for item in state["closed_watch"] if item["symbol"] == symbol), None)
             if watch is None or at < int(watch["closed_at"]):
+                if changed:
+                    self._write(state)
                 return None
             watch["green_count"] = int(watch["green_count"]) + 1
-            fired = watch["green_count"] >= CLOSED_GREEN_LIMIT
-            record = {
-                "symbol": symbol,
-                "closed_at": watch["closed_at"],
-                "green_count": watch["green_count"],
-            }
-            if fired:
-                state["closed_watch"] = [item for item in state["closed_watch"] if item["symbol"] != symbol]
+            watch["green_streak"] = int(watch["green_streak"]) + 1
+            record = _public_watch_item(watch)
+            record["buyback"] = watch["green_count"] == CLOSED_GREEN_LIMIT
+            record["emphasis"] = watch["green_streak"] >= OLD_COIN_GREEN_STREAK
             self._write(state)
-            return record if fired else None
+            return record
+
+    def note_other_broadcast(self, raw, at_ms: int) -> None:
+        """A sent broadcast that is not a rising green clears the consecutive streak.
+
+        ``green_count`` is the running total for the buy-back alert and stays.
+        Broadcasts from before the close are ignored.
+        """
+        try:
+            symbol = normalize_symbol(raw)
+            at = int(at_ms)
+        except (TypeError, ValueError):
+            return
+        with _FileLock(self._lock_path):
+            state = self._load()
+            changed = _drop_expired(state, at)
+            watch = next((item for item in state["closed_watch"] if item["symbol"] == symbol), None)
+            if watch is not None and at >= int(watch["closed_at"]) and int(watch["green_streak"]) != 0:
+                watch["green_streak"] = 0
+                changed = True
+            if changed:
+                self._write(state)
 
     def observe_prices(self, prices: dict | None) -> list[dict]:
         """Fill missing reference prices, then return stop-loss breaches.
@@ -397,6 +515,7 @@ class HoldingsBook:
                     "symbol": item["symbol"],
                     "closed_at": int(item["closed_at"]),
                     "green_count": int(item["green_count"]),
+                    "green_streak": int(item["green_streak"]),
                 }
                 for item in state["closed_watch"]
             ],

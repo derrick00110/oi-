@@ -190,7 +190,10 @@ class HoldingsApiTest(unittest.TestCase):
             self.assertEqual([item["symbol"] for item in listed["payload"]["holdings"]], ["MANTRAUSDT", "SOLUSDT"])
             self.assertIn("entry_price", listed["payload"]["holdings"][0])
             self.assertEqual([item["symbol"] for item in listed["payload"]["closed_watch"]], ["ETHUSDT"])
-            self.assertEqual(listed["payload"]["closed_watch"][0]["green_count"], 0)
+            closed = listed["payload"]["closed_watch"][0]
+            self.assertEqual(closed["green_count"], 0)
+            self.assertEqual(closed["green_streak"], 0)
+            self.assertEqual(closed["expires_at"] - closed["closed_at"], 7 * 24 * 60 * 60 * 1000)
             stored = json.loads((path / "holdings.json").read_text(encoding="utf-8"))
             self.assertEqual([item["symbol"] for item in stored["holdings"]], ["MANTRAUSDT", "SOLUSDT"])
             self.assertEqual(stored["closed_watch"][0]["symbol"], "ETHUSDT")

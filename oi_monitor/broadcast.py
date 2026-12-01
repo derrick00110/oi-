@@ -352,6 +352,24 @@ def buyback_text(symbol: str, row: dict) -> str:
     )
 
 
+def old_coin_emphasis_text(symbol: str, streak: int) -> str:
+    """Extra alert from the 4th consecutive rising green, and every one after it.
+
+    The regular broadcast is unchanged apart from the 【老币】 prefix. This one
+    does not count as a green broadcast.
+    """
+    return (
+        f"{OLD_COIN_EMPHASIS_PREFIX} [{symbol}] "
+        f"平仓后已连续 {int(streak)} 次绿色播报（OI 与价格共振上涨），需重点关注"
+    )
+
+
+def _with_old_coin(text: str, symbol, old_symbols: set[str]) -> str:
+    if symbol and symbol in old_symbols:
+        return f"{OLD_COIN_PREFIX} {text}"
+    return text
+
+
 def _merged_prices(rows, extra) -> dict:
     """Row prices win. ``extra`` covers holdings the scan did not turn into rows."""
     found = {}
@@ -441,8 +459,13 @@ HOLDING_WARN_DIRECTION = "holding-warn"
 # are not green broadcasts, so they do not take the repeat mark or the daily count.
 STOP_LOSS_PREFIX = "\U0001F6A8\u3010\u6301\u4ed3\u6b62\u635f\u63d0\u9192\u00b7\u8dcc\u7834-12.5%\u3011"
 BUYBACK_PREFIX = "\U0001F514\u3010\u5e73\u4ed3\u5e01\u4e70\u56de\u63d0\u9192\u3011"
+# Old coins are closed holdings inside the seven-day window. The mark sits in front of
+# the whole broadcast, including the daily repeat mark, and the rest of the text stays.
+OLD_COIN_PREFIX = "\u3010\u8001\u5e01\u3011"
+OLD_COIN_EMPHASIS_PREFIX = "\U0001F514\U0001F514\u3010\u8001\u5e01\u7740\u91cd\u63d0\u9192\u3011"
 STOP_RULE_ID = "holding-stop"
 BUYBACK_RULE_ID = "closed-buyback"
+OLD_COIN_EMPHASIS_RULE_ID = "old-coin-emphasis"
 # Bullish direction emoji. Asia/Shanghai matches the daily memory files (UTC+8, no daylight saving).
 GREEN_MARK = "\U0001F7E2"
 SHANGHAI = timezone(timedelta(hours=8))
@@ -798,6 +821,7 @@ class BroadcastBook:
             rules = [rule for rule in self.rules if rule.get("enabled")]
             chop = float(self.settings.get("priceChopPct") or 0.5)
         holdings = self.holdings.list()
+        old_symbols = self.holdings.active_symbols()
         found = []
         for row in rows:
             for rule in rules:
@@ -815,7 +839,7 @@ class BroadcastBook:
                         "move": round(move, 4),
                         "pricePct": change.get("pricePct"),
                         "fact": hit["fact"],
-                        "text": hit["text"],
+                        "text": _with_old_coin(hit["text"], row.get("symbol") or "", old_symbols),
                         "rank": hit["rank"],
                         "window": rule["window"],
                     }
@@ -832,6 +856,7 @@ class BroadcastBook:
             cap = int(self.settings.get("maxPerRound") or 5)
             chop = float(self.settings.get("priceChopPct") or 0.5)
         holdings = self.holdings.list()
+        old_symbols = self.holdings.active_symbols(moment)
         for row in rows:
             for rule in rules:
                 hit = describe(row, rule, chop, holdings)
@@ -846,6 +871,8 @@ class BroadcastBook:
         matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
         created = []
         buyback_rows = []
+        emphasis_rows = []
+        sent_at = int(moment * 1000)
         with self._lock:
             for _rank, _score, key, text, row, rule, move, fact, long_green in matches:
                 if len(created) >= cap:
@@ -859,9 +886,10 @@ class BroadcastBook:
                 if GREEN_MARK in text:
                     count = self._next_green_count(row["symbol"], moment)
                     text = _apply_green_repeat(text, count)
+                text = _with_old_coin(text, row["symbol"], old_symbols)
                 item = {
                     "id": self.next_id,
-                    "at": int(moment * 1000),
+                    "at": sent_at,
                     "symbol": row["symbol"],
                     "base": row.get("base") or row["symbol"],
                     "ruleId": rule["id"],
@@ -877,15 +905,21 @@ class BroadcastBook:
                 created.append(item)
                 # Only a broadcast that actually went out counts. Resonance means
                 # open interest and price both rose; a green mark from a doubling
-                # while price fell does not.
+                # while price fell does not, and it clears the consecutive streak.
                 if long_green:
-                    fired = self.holdings.note_long_green(row["symbol"], int(moment * 1000))
-                    if fired is not None:
+                    noted = self.holdings.note_long_green(row["symbol"], sent_at)
+                    if noted is not None and noted.get("buyback"):
                         buyback_rows.append(row)
+                    if noted is not None and noted.get("emphasis"):
+                        emphasis_rows.append((row, int(noted["green_streak"])))
+                elif row["symbol"] in old_symbols:
+                    self.holdings.note_other_broadcast(row["symbol"], sent_at)
             for event in self.holdings.observe_prices(_merged_prices(rows, prices)):
                 created.append(self._alert_item(self._stop_item(event, moment, rows)))
             for row in buyback_rows:
                 created.append(self._alert_item(self._buyback_item(row, moment)))
+            for row, streak in emphasis_rows:
+                created.append(self._alert_item(self._emphasis_item(row, moment, streak)))
             if created:
                 self.items = self.items[-5000:]
                 self._write_state()
@@ -927,6 +961,21 @@ class BroadcastBook:
             "move": round(float((row.get("cycle") or {}).get("oiValuePct") or 0), 4),
             "text": buyback_text(symbol, row),
             "fact": "平仓后已出现 2 次绿色播报，买回提醒",
+        }
+
+    def _emphasis_item(self, row: dict, moment: float, streak: int) -> dict:
+        symbol = row.get("symbol") or ""
+        return {
+            "id": self.next_id,
+            "at": int(moment * 1000),
+            "symbol": symbol,
+            "base": row.get("base") or _symbol_base(symbol, [row]),
+            "ruleId": OLD_COIN_EMPHASIS_RULE_ID,
+            "window": "5m",
+            "metric": "oiValuePct",
+            "move": round(float((row.get("cycle") or {}).get("oiValuePct") or 0), 4),
+            "text": old_coin_emphasis_text(symbol, streak),
+            "fact": f"平仓后已连续 {int(streak)} 次绿色播报，老币着重提醒",
         }
 
     def replace_rules(self, raw) -> list[dict]:
