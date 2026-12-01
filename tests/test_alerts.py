@@ -299,7 +299,7 @@ class StopLossTest(unittest.TestCase):
 
 
 class ClosedWatchTest(unittest.TestCase):
-    def test_two_green_broadcasts_then_drop_and_readd_clears(self):
+    def test_two_green_broadcasts_stay_on_the_watch(self):
         with tempfile.TemporaryDirectory() as directory:
             book = BroadcastBook(Path(directory))
             removed = book.holdings.remove("MANTRA", now=1_000)
@@ -340,13 +340,19 @@ class ClosedWatchTest(unittest.TestCase):
             self.assertTrue(second[1]["text"].startswith("🔔"))
             self.assertNotIn("🟢", second[1]["text"])
             self.assertNotIn("🔁", second[1]["text"])
-            self.assertEqual(book.holdings.public()["closed_watch"], [])
+            # Buy-back no longer drops the coin. It stays an old coin until 7 days
+            # pass, or it is held again. The white broadcast cleared the streak.
+            watched = book.holdings.public()["closed_watch"]
+            self.assertEqual(watched[0]["symbol"], "MANTRAUSDT")
+            self.assertEqual(watched[0]["green_count"], 2)
+            self.assertEqual(watched[0]["green_streak"], 1)
             texts = [item["text"] for item in book.snapshot()["items"]]
             self.assertTrue(any(text.startswith(BUYBACK_PREFIX) for text in texts))
 
             later = book.evaluate([green], 5, now=start + 2 * MIN_DIRECTION_COOLDOWN_SEC)
             self.assertEqual(len(later), 1)
             self.assertNotIn("买回", later[0]["text"])
+            self.assertEqual(book.holdings.public()["closed_watch"][0]["green_count"], 3)
 
     def test_readd_drops_the_watch_before_two_greens(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -396,9 +402,11 @@ class ClosedWatchTest(unittest.TestCase):
             second = book.evaluate([green], 2, now=2_000 + MIN_DIRECTION_COOLDOWN_SEC)
             self.assertTrue(second[-1]["text"].startswith("🔔【平仓币买回提醒】 [牛来USDT]"))
             self.assertIn("平仓后已出现 2 次绿色播报（OI 与价格共振上涨）", second[-1]["text"])
-            self.assertEqual(book.holdings.public()["closed_watch"], [])
+            self.assertEqual(book.holdings.public()["closed_watch"][0]["symbol"], "牛来USDT")
+            self.assertEqual(book.holdings.public()["closed_watch"][0]["green_count"], 2)
             raw = (Path(directory) / "holdings.json").read_text(encoding="utf-8")
-            self.assertNotIn("牛来USDT", raw)
+            self.assertIn("牛来USDT", raw)
+            self.assertNotIn("\\u", raw)
 
 
 class PublicPriceTest(unittest.TestCase):
