@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -1067,11 +1068,137 @@ class BroadcastBook:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def post_webhook(url: str, item: dict, timeout: float = 5, token: str = "") -> None:
-    body = json.dumps(
-        {"text": item["text"], "symbol": item["symbol"], "id": item["id"]},
-        ensure_ascii=False,
-    ).encode("utf-8")
+_PRICE_UP_RE = re.compile(r"价格上涨\s*(\d+(?:\.\d+)?)%")
+_PRICE_DOWN_RE = re.compile(r"价格下跌\s*(\d+(?:\.\d+)?)%")
+_SIGNED_CHANGE_RE = re.compile(r"涨跌\s*([+-]?\d+(?:\.\d+)?)%")
+_OI_SIGNED_RE = re.compile(r"未平仓金额\s*([+-]\d+(?:\.\d+)?)%")
+
+
+def _as_batch(items) -> list[dict]:
+    if isinstance(items, dict):
+        return [items]
+    return list(items or [])
+
+
+def _broadcast_group(item: dict) -> int:
+    """0 urgent (🚨/🔔), 1 green rising, 2 white or anything else. Stable within a group."""
+    text = str(item.get("text") or "")
+    if "\U0001F6A8" in text or "\U0001F514" in text:
+        return 0
+    if GREEN_MARK in text:
+        return 1
+    return 2
+
+
+def _broadcast_fields(item: dict) -> dict:
+    """Fields the webhook consumer relays. Other keys on the scan item stay off the wire."""
+    fields = {
+        "id": item.get("id"),
+        "symbol": item.get("symbol"),
+        "text": "" if item.get("text") is None else item.get("text"),
+    }
+    if "at" in item and item.get("at") is not None:
+        fields["at"] = item["at"]
+    return fields
+
+
+def _short_symbol(item: dict) -> str:
+    base = item.get("base")
+    if isinstance(base, str) and base.strip() and not base.strip().upper().endswith("USDT"):
+        return base.strip()
+    symbol = str(item.get("symbol") or (base if isinstance(base, str) else "") or "").strip()
+    if symbol.upper().endswith("USDT") and len(symbol) > 4:
+        return symbol[:-4]
+    return symbol
+
+
+def _with_sign(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith(("+", "-")):
+        return f"{text}%"
+    return f"+{text}%"
+
+
+def _summary_move(text: str) -> str:
+    """Tick price change when the broadcast has one, otherwise OI or a short direction."""
+    signed = _SIGNED_CHANGE_RE.search(text)
+    if signed:
+        return _with_sign(signed.group(1))
+    up = _PRICE_UP_RE.search(text)
+    if up:
+        return f"+{up.group(1)}%"
+    down = _PRICE_DOWN_RE.search(text)
+    if down:
+        return f"-{down.group(1)}%"
+    if "价格持平" in text:
+        return "0%"
+    oi = _OI_SIGNED_RE.search(text)
+    if oi:
+        return _with_sign(oi.group(1))
+    if "上涨" in text:
+        return "上涨"
+    if "下跌" in text:
+        return "下跌"
+    return ""
+
+
+def _summary_mark(text: str) -> str:
+    if "\U0001F6A8" in text:
+        return "\U0001F6A8"
+    if "\U0001F514" in text:
+        return "\U0001F514"
+    if GREEN_MARK in text:
+        return GREEN_MARK
+    return "\u26AA"
+
+
+def _summary_chip(item: dict) -> str:
+    text = str(item.get("text") or "")
+    move = _summary_move(text)
+    chip = f"{_summary_mark(text)} {_short_symbol(item)}"
+    if move:
+        return f"{chip} {move}"
+    return chip
+
+
+def _batch_text(items: list[dict]) -> str:
+    header = f"\U0001F4E6 本轮合并 {len(items)} 币：" + "\uFF5C".join(_summary_chip(item) for item in items)
+    body = "\n\n".join("" if item.get("text") is None else str(item.get("text")) for item in items)
+    return f"{header}\n\n{body}"
+
+
+def webhook_payload(items) -> dict:
+    """One JSON object for every broadcast produced by a single scan round.
+
+    A one-item round keeps top-level ``id``, ``symbol`` and ``text`` so an older
+    consumer can keep reading a single event. Two or more items share one ``text``
+    whose first line is the notification preview.
+    """
+    ordered = sorted(_as_batch(items), key=_broadcast_group)
+    broadcasts = [_broadcast_fields(item) for item in ordered]
+    ids = [item["id"] for item in broadcasts]
+    count = len(broadcasts)
+    if count == 1:
+        one = broadcasts[0]
+        return {
+            "id": one["id"],
+            "symbol": one["symbol"],
+            "text": one["text"],
+            "count": 1,
+            "ids": ids,
+            "broadcasts": broadcasts,
+        }
+    return {
+        "text": _batch_text(ordered),
+        "count": count,
+        "ids": ids,
+        "broadcasts": broadcasts,
+    }
+
+
+def post_webhook(url: str, items, timeout: float = 5, token: str = "") -> None:
+    """POST one scan round. ``items`` is one broadcast dict or the whole round."""
+    body = json.dumps(webhook_payload(items), ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "oi-monitor"}
     if str(token or "").strip():
         auth = authorization_value(token)
@@ -1083,31 +1210,31 @@ def post_webhook(url: str, item: dict, timeout: float = 5, token: str = "") -> N
         response.read()
 
 
-def deliver_webhook(url: str, item: dict, token: str = "") -> str | None:
-    if not url:
+def deliver_webhook(url: str, items, token: str = "") -> str | None:
+    batch = _as_batch(items)
+    if not url or not batch:
         return None
     try:
-        post_webhook(url, item, token=token)
+        post_webhook(url, batch, token=token)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return _redact(str(exc), token)[:180]
     return None
 
 
 def queue_webhooks(url: str, items: list[dict], token: str = "") -> threading.Thread | None:
-    """POST broadcasts off the scan thread. Failures are logged without the token."""
+    """POST one scan round off the scan thread. A failure is one log line, without the token."""
     if not url or not items:
         return None
     pending = [dict(item) for item in items]
     secret = str(token or "")
 
     def run() -> None:
-        for item in pending:
-            try:
-                error = deliver_webhook(url, item, secret)
-            except Exception:
-                error = "发送失败"
-            if error:
-                LOG.warning("webhook 发送失败：%s", _redact(error, secret))
+        try:
+            error = deliver_webhook(url, pending, secret)
+        except Exception:
+            error = "发送失败"
+        if error:
+            LOG.warning("webhook 发送失败：%s", _redact(error, secret))
 
     thread = threading.Thread(target=run, name="webhook", daemon=True)
     thread.start()

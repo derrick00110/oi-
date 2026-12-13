@@ -151,9 +151,10 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(oi_move_threshold(4_999_999), 10)
         self.assertEqual(oi_move_threshold(5_000_000), 9)
         self.assertEqual(oi_move_threshold(10_000_000), 9)
-        self.assertEqual(oi_move_threshold(10_000_001), 5)
-        self.assertEqual(oi_move_threshold(15_000_000), 5)
-        self.assertEqual(oi_move_threshold(15_000_001), 5)
+        self.assertEqual(oi_move_threshold(10_000_001), 7)
+        self.assertEqual(oi_move_threshold(15_000_000), 7)
+        self.assertEqual(oi_move_threshold(19_999_999), 7)
+        self.assertEqual(oi_move_threshold(20_000_000), 5)
         self.assertEqual(oi_move_threshold(30_000_000), 5)
 
     def test_broadcast_uses_first_and_fifth_tick_only(self):
@@ -234,7 +235,7 @@ class MetricsTest(unittest.TestCase):
         self.assertTrue(rolled["ready"])
         self.assertEqual(rolled["fifth"], 10_500_000)
         rolled_screen = screen_change(rolled["fifth"], rolled["oiValuePct"], rolled["pricePct"], rolled["oiValueDelta"])
-        self.assertEqual(rolled_screen["threshold"], 5)
+        self.assertEqual(rolled_screen["threshold"], 7)
         self.assertNotEqual([tick["at"] for tick in rolled["ticks"]][0] % half, 0)
 
         small = []

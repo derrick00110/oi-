@@ -158,10 +158,27 @@ class BroadcastTest(unittest.TestCase):
         self.assertIsNone(compose(band_row(oi_value=4_000_000, move=9.9), rule))
         self.assertIn("优先推报，做多信号", compose(band_row(oi_value=4_000_000, move=10), rule))
         self.assertIn("弃盘行情，需观望", compose(band_row(oi_value=4_000_000, value_move=-10, price_move=-3), rule))
-        self.assertIn("优先推报，做多信号", compose(band_row(oi_value=12_000_000, move=5), rule))
-        self.assertIsNone(compose(band_row(oi_value=12_000_000, move=4.9), rule))
-        self.assertIn("优先推报，做多信号", compose(band_row(oi_value=18_000_000, move=5), rule))
-        self.assertIsNone(compose(band_row(oi_value=18_000_000, move=4.9), rule))
+        self.assertIsNone(compose(band_row(oi_value=10_000_001, move=6.9), rule))
+        self.assertIn("优先推报，做多信号", compose(band_row(oi_value=10_000_001, move=7), rule))
+        self.assertIsNone(compose(band_row(oi_value=12_000_000, move=6.9), rule))
+        self.assertIn("优先推报，做多信号", compose(band_row(oi_value=12_000_000, move=7), rule))
+        self.assertIsNone(compose(band_row(oi_value=18_000_000, move=6.9), rule))
+        self.assertIn("优先推报，做多信号", compose(band_row(oi_value=18_000_000, move=7), rule))
+        self.assertIsNone(
+            compose(band_row(oi_value=19_999_999.99, move=6.9, value_delta=-1_000_000, price_move=1), rule)
+        )
+        just_under = compose(
+            band_row(oi_value=19_999_999.99, move=7, value_delta=-1_000_000, price_move=1), rule
+        )
+        self.assertIn("优先推报，做多信号", just_under)
+        self.assertNotIn("\U0001F525", just_under)
+        self.assertIn(
+            "优先推报，做多信号",
+            compose(band_row(oi_value=20_000_000, move=5, value_delta=-100_000, price_move=1), rule),
+        )
+        self.assertIsNone(
+            compose(band_row(oi_value=20_000_000, move=4.9, value_delta=-100_000, price_move=1), rule)
+        )
 
         doubled = compose(band_row(oi_value=10_000_000, value_delta=5_000_000, move=100, price_move=8), rule)
         self.assertIn("最高级别", doubled)
@@ -270,7 +287,7 @@ class BroadcastTest(unittest.TestCase):
         self.assertTrue(early_view["ready"])
         self.assertEqual([tick["at"] for tick in early_view["ticks"]], [base + minute * 60 * 1000 for minute, _amount in early_spec])
         early_gate = screen_change(early_view["fifth"], early_view["oiValuePct"], early_view["pricePct"], early_view["oiValueDelta"])
-        self.assertEqual(early_gate["threshold"], 5)
+        self.assertEqual(early_gate["threshold"], 7)
         self.assertTrue(early_gate["qualified"])
 
         flat = points([(-10, 10_000_000), (-5, 10_000_000), (0, 10_000_000), (5, 10_000_000), (10, 10_000_000)])
@@ -386,7 +403,7 @@ class BroadcastTest(unittest.TestCase):
         self.assertNotIn("关键分水岭", exact)
 
         below = compose(
-            band_row(oi_value=19_999_999.99, value_move=-6, move=-6, price_move=3, value_delta=-1_000_000),
+            band_row(oi_value=19_999_999.99, value_move=-7, move=-7, price_move=3, value_delta=-1_000_000),
             rule,
         )
         self.assertTrue(below.startswith("⚪ ["), below)

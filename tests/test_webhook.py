@@ -20,6 +20,7 @@ from oi_monitor.broadcast import (
     deliver_webhook,
     post_webhook,
     queue_webhooks,
+    webhook_payload,
 )
 from server import BroadcastLoop, Handler
 
@@ -62,7 +63,18 @@ class WebhookDeliveryTest(unittest.TestCase):
         self.assertEqual(seen["method"], "POST")
         self.assertEqual(seen["timeout"], 5)
         self.assertIsNone(seen["auth"])
-        self.assertEqual(seen["body"], {"text": "播报正文", "symbol": "BTCUSDT", "id": 1})
+        self.assertEqual(
+            seen["body"],
+            {
+                "id": 1,
+                "symbol": "BTCUSDT",
+                "text": "播报正文",
+                "count": 1,
+                "ids": [1],
+                "broadcasts": [{"id": 1, "symbol": "BTCUSDT", "text": "播报正文"}],
+            },
+        )
+        self.assertNotIn("extra", json.dumps(seen["body"], ensure_ascii=False))
         self.assertEqual(seen["type"], "application/json; charset=utf-8")
         self.assertEqual(seen["agent"], "oi-monitor")
         self.assertIsNone(deliver_webhook("", _item(), token=TOKEN))
@@ -86,7 +98,8 @@ class WebhookDeliveryTest(unittest.TestCase):
                 with patch("urllib.request.urlopen", fake_open):
                     self.assertIsNone(deliver_webhook(URL, _item(), token=token))
                 self.assertEqual(seen["auth"], expected)
-                self.assertEqual(set(seen["body"]), {"text", "symbol", "id"})
+                self.assertEqual(set(seen["body"]), {"id", "symbol", "text", "count", "ids", "broadcasts"})
+                self.assertEqual(set(seen["body"]["broadcasts"][0]), {"id", "symbol", "text"})
                 self.assertNotIn(token.strip(), json.dumps({k: v for k, v in seen.items() if k != "auth"}))
 
     def test_authorization_value_rejects_header_injection(self):
@@ -115,13 +128,11 @@ class WebhookDeliveryTest(unittest.TestCase):
 
         def fake_open(request, timeout=0):
             body = json.loads(request.data.decode("utf-8"))
-            calls.append(body["id"])
+            calls.append(body["ids"])
             auths.append(request.get_header("Authorization"))
-            if body["id"] == 1:
-                entered.set()
-                release.wait(2)
-                raise urllib.error.URLError(f"down {TOKEN}")
-            return _Response()
+            entered.set()
+            release.wait(2)
+            raise urllib.error.URLError(f"down {TOKEN}")
 
         with patch("urllib.request.urlopen", fake_open):
             started = time.perf_counter()
@@ -137,30 +148,28 @@ class WebhookDeliveryTest(unittest.TestCase):
                     self.assertFalse(thread.is_alive())
             finally:
                 release.set()
-        self.assertEqual(calls, [1, 2])
-        self.assertEqual(auths, [f"Bearer {TOKEN}", f"Bearer {TOKEN}"])
+        self.assertEqual(calls, [[1, 2]])
+        self.assertEqual(auths, [f"Bearer {TOKEN}"])
         logged = "\n".join(caught.output)
         self.assertIn("webhook 发送失败", logged)
         self.assertNotIn(TOKEN, logged)
         self.assertIsNone(queue_webhooks("", [_item()], TOKEN))
         self.assertIsNone(queue_webhooks(URL, [], TOKEN))
 
-    def test_unexpected_error_does_not_stop_the_rest_or_log_the_token(self):
+    def test_unexpected_error_logs_once_without_the_token(self):
         calls = []
 
         def fake_open(request, timeout=0):
             body = json.loads(request.data.decode("utf-8"))
-            calls.append(body["id"])
-            if body["id"] == 1:
-                raise RuntimeError(TOKEN)
-            return _Response()
+            calls.append(body["ids"])
+            raise RuntimeError(TOKEN)
 
         with patch("urllib.request.urlopen", fake_open):
             with self.assertLogs("oi-monitor", level="WARNING") as caught:
                 thread = queue_webhooks(URL, [_item(1), _item(2)], TOKEN)
                 thread.join(2)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(calls, [1, 2])
+        self.assertEqual(calls, [[1, 2]])
         self.assertNotIn(TOKEN, "\n".join(caught.output))
         self.assertIn("webhook 发送失败", "\n".join(caught.output))
 
@@ -327,10 +336,11 @@ class ScanLoopWebhookTest(unittest.TestCase):
         done = threading.Event()
         seen = {}
 
-        def slow(url, item, timeout=5, token=""):
+        def slow(url, items, timeout=5, token=""):
+            seen["calls"] = seen.get("calls", 0) + 1
             seen["token"] = token
             seen["url"] = url
-            seen["body"] = {"text": item["text"], "symbol": item["symbol"], "id": item["id"]}
+            seen["items"] = items
             entered.set()
             release.wait(2)
             done.set()
@@ -362,9 +372,21 @@ class ScanLoopWebhookTest(unittest.TestCase):
             logged = "\n".join(caught.output)
             self.assertIn("播报正文", logged)
             self.assertNotIn(TOKEN, logged)
+            self.assertEqual(seen["calls"], 1)
             self.assertEqual(seen["token"], TOKEN)
             self.assertNotIn(TOKEN, seen["url"])
-            self.assertEqual(seen["body"], {"text": "播报正文", "symbol": "BTCUSDT", "id": 1})
+            self.assertEqual(len(seen["items"]), 1)
+            self.assertEqual(
+                webhook_payload(seen["items"]),
+                {
+                    "id": 1,
+                    "symbol": "BTCUSDT",
+                    "text": "播报正文",
+                    "count": 1,
+                    "ids": [1],
+                    "broadcasts": [{"id": 1, "symbol": "BTCUSDT", "text": "播报正文"}],
+                },
+            )
 
     def test_tick_keeps_going_when_webhook_fails(self):
         auths = []
@@ -400,9 +422,173 @@ class ScanLoopWebhookTest(unittest.TestCase):
                 threads[0].join(2)
                 self.assertFalse(threads[0].is_alive())
             logged = "\n".join(caught.output)
-            self.assertEqual(auths, [f"Bearer {TOKEN}", f"Bearer {TOKEN}"])
+            self.assertEqual(auths, [f"Bearer {TOKEN}"])
             self.assertIn("webhook 发送失败", logged)
             self.assertNotIn(TOKEN, logged)
+
+    def test_each_scan_round_posts_exactly_once(self):
+        single = {
+            "id": 7,
+            "at": 55,
+            "symbol": "BTCUSDT",
+            "base": "BTC",
+            "text": "🟢 [BTCUSDT] 币安未平仓金额 +6.0%，第 1 次到第 5 次刻度价格上涨 1.2%",
+            "extra": "not-in-body",
+        }
+        buyback = _round_item(
+            10,
+            "ETHUSDT",
+            "ETH",
+            "🔔【平仓币买回提醒】 [ETHUSDT] 平仓后已出现 2 次绿色播报（OI 与价格共振上涨），"
+            "未平仓金额：750 万美元，价格 0.42，未平仓金额 +12.0%，第 1 次到第 5 次刻度价格上涨 6.0%",
+        )
+        sky = _round_item(
+            11,
+            "SKYAIUSDT",
+            "SKYAI",
+            "⚪ [SKYAIUSDT] 币安未平仓金额 -3.0%，第 1 次到第 5 次刻度价格下跌 10.7%，可能为出货、洗盘或蓄力",
+        )
+        stop = _round_item(
+            12,
+            "MANTRAUSDT",
+            "MANTRA",
+            "🚨【持仓止损提醒·跌破-12.5%】 [MANTRAUSDT] 参考价 1.25，现价 1.09，涨跌 -12.8%",
+        )
+        aria = _round_item(
+            13,
+            "ARIAUSDT",
+            "ARIA",
+            "🟢 [ARIAUSDT] 币安未平仓金额 +6.5%，第 1 次到第 5 次刻度价格上涨 0.9%，优先推报，做多信号",
+        )
+        rounds = [[single], [buyback, sky, stop, aria]]
+        posted = []
+        threads = []
+        real_queue = queue_webhooks
+
+        def fake_open(request, timeout=0):
+            posted.append(json.loads(request.data.decode("utf-8")))
+            return _Response()
+
+        def spy(url, items, token=""):
+            thread = real_queue(url, items, token)
+            threads.append(thread)
+            return thread
+
+        with tempfile.TemporaryDirectory() as directory:
+            book = BroadcastBook(Path(directory))
+            book.update_settings({"webhookUrl": URL, "webhookToken": TOKEN})
+
+            def evaluate(*_args, **_kwargs):
+                return rounds.pop(0)
+
+            book.evaluate = evaluate
+
+            class Monitor:
+                def scan(self, limit, fresh=True):
+                    return {"rows": [], "snapshotAt": 1, "requested": 1, "returned": 0}
+
+            loop = BroadcastLoop(Monitor(), book)
+            with patch("server.MEMORY.record_scan", lambda *args, **kwargs: None), patch(
+                "server.queue_webhooks", spy
+            ), patch("urllib.request.urlopen", fake_open), self.assertLogs("oi-monitor", level="INFO"):
+                loop.tick()
+                loop.tick()
+            for thread in threads:
+                thread.join(2)
+
+        self.assertEqual(len(threads), 2)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+
+        self.assertEqual(len(posted), 2)
+        self.assertEqual(
+            posted[0],
+            {
+                "id": 7,
+                "symbol": "BTCUSDT",
+                "text": single["text"],
+                "count": 1,
+                "ids": [7],
+                "broadcasts": [
+                    {"id": 7, "symbol": "BTCUSDT", "text": single["text"], "at": 55},
+                ],
+            },
+        )
+        self.assertNotIn("extra", json.dumps(posted[0], ensure_ascii=False))
+        batch = posted[1]
+        self.assertEqual(set(batch), {"text", "count", "ids", "broadcasts"})
+        self.assertEqual(batch["count"], 4)
+        self.assertEqual(batch["ids"], [10, 12, 13, 11])
+        self.assertEqual([item["text"] for item in batch["broadcasts"]], [buyback["text"], stop["text"], aria["text"], sky["text"]])
+        self.assertEqual([item["at"] for item in batch["broadcasts"]], [10, 12, 13, 11])
+        header, *bodies = batch["text"].split("\n\n")
+        self.assertEqual(
+            header,
+            "📦 本轮合并 4 币：🔔 ETH +6.0%｜🚨 MANTRA -12.8%｜🟢 ARIA +0.9%｜⚪ SKYAI -10.7%",
+        )
+        self.assertEqual(bodies, [buyback["text"], stop["text"], aria["text"], sky["text"]])
+
+
+def _round_item(item_id, symbol, base, text):
+    return {
+        "id": item_id,
+        "at": item_id,
+        "symbol": symbol,
+        "base": base,
+        "text": text,
+        "fact": "keep-off-wire",
+    }
+
+
+class WebhookBatchPayloadTest(unittest.TestCase):
+    def test_single_text_is_unchanged_and_keeps_at(self):
+        text = "🟢 [BTCUSDT] 币安未平仓金额 +6.0%，第 1 次到第 5 次刻度价格上涨 1.2%"
+        payload = webhook_payload([{"id": 4, "symbol": "BTCUSDT", "text": text, "at": 99, "extra": "nope"}])
+        self.assertEqual(payload["text"], text)
+        self.assertEqual(payload["id"], 4)
+        self.assertEqual(payload["symbol"], "BTCUSDT")
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["ids"], [4])
+        self.assertEqual(payload["broadcasts"], [{"id": 4, "symbol": "BTCUSDT", "text": text, "at": 99}])
+
+    def test_green_rising_sorts_ahead_of_white_without_reshuffling_a_group(self):
+        first_green = _round_item(
+            1, "BBBUSDT", "BBB", "🟢 [BBBUSDT] 币安未平仓金额 +2.0%，第 1 次到第 5 次刻度价格上涨 1.0%"
+        )
+        white = _round_item(
+            2, "AAAUSDT", "AAA", "⚪ [AAAUSDT] 币安未平仓金额 -1.0%，第 1 次到第 5 次刻度价格下跌 2.0%"
+        )
+        second_green = _round_item(
+            3, "CCCUSDT", "CCC", "🟢 [CCCUSDT] 币安未平仓金额 +4.0%，第 1 次到第 5 次刻度价格上涨 3.0%"
+        )
+        original = [first_green, white, second_green]
+        payload = webhook_payload(original)
+        self.assertEqual([item["id"] for item in original], [1, 2, 3])
+        self.assertEqual(payload["ids"], [1, 3, 2])
+        self.assertEqual(payload["count"], 3)
+        header, *bodies = payload["text"].split("\n\n")
+        self.assertEqual(header, "📦 本轮合并 3 币：🟢 BBB +1.0%｜🟢 CCC +3.0%｜⚪ AAA -2.0%")
+        self.assertEqual(bodies, [first_green["text"], second_green["text"], white["text"]])
+        self.assertNotIn("keep-off-wire", json.dumps(payload, ensure_ascii=False))
+
+    def test_summary_uses_price_then_open_interest_then_direction(self):
+        flat = _round_item(1, "XUSDT", "X", "⚪ [XUSDT] 币安未平仓金额 +3.0%，第 1 次到第 5 次刻度价格持平")
+        missing = _round_item(
+            2, "YUSDT", "", "🟢 [YUSDT] 币安未平仓金额 +8.0%，第 1 次到第 5 次刻度的价格变动暂无"
+        )
+        emphasis = _round_item(
+            3,
+            "SOLUSDT",
+            "SOL",
+            "🔔🔔【老币着重提醒】 [SOLUSDT] 平仓后已连续 4 次绿色播报（OI 与价格共振上涨），需重点关注",
+        )
+        tia = _round_item(
+            4, "TIAUSDT", "TIA", "⚪ [TIAUSDT] 币安未平仓金额 -1.0%，第 1 次到第 5 次刻度价格下跌 1.4%"
+        )
+        payload = webhook_payload([tia, emphasis, missing, flat])
+        self.assertEqual(payload["ids"], [3, 2, 4, 1])
+        header = payload["text"].split("\n\n", 1)[0]
+        self.assertEqual(header, "📦 本轮合并 4 币：🔔 SOL 上涨｜🟢 Y +8.0%｜⚪ TIA -1.4%｜⚪ X 0%")
+        self.assertEqual(payload["broadcasts"][1]["symbol"], "YUSDT")
 
 
 if __name__ == "__main__":
