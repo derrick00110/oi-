@@ -292,8 +292,11 @@ class StopLossTest(unittest.TestCase):
 
             with patch("urllib.request.urlopen", fake_open):
                 post_webhook("https://example.test/hook", sent[0], token="tok")
-            self.assertEqual(set(seen["body"]), {"text", "symbol", "id"})
+            self.assertEqual(set(seen["body"]), {"id", "symbol", "text", "count", "ids", "broadcasts"})
             self.assertEqual(seen["body"]["symbol"], "牛来USDT")
+            self.assertEqual(seen["body"]["count"], 1)
+            self.assertEqual(seen["body"]["ids"], [seen["body"]["id"]])
+            self.assertEqual(seen["body"]["broadcasts"][0]["text"], seen["body"]["text"])
             self.assertTrue(seen["body"]["text"].startswith("🚨【持仓止损提醒·跌破-12.5%】 [牛来USDT]"))
             self.assertEqual(seen["auth"], "Bearer tok")
 
